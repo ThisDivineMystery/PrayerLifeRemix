@@ -278,7 +278,7 @@ export default function App() {
     isShared: boolean, 
     aiSuggestions?: string,
     existingId?: string
-  ): Promise<{ success: boolean; error?: string }> => {
+  ): Promise<{ success: boolean; error?: string; timedOut?: boolean }> => {
     showNotice("Saving your prayer...", "pending", 2000);
 
     // 1. Wait for Firebase authentication initialization before deciding between cloud and guest storage
@@ -308,7 +308,7 @@ export default function App() {
       aiSuggestions
     };
 
-    let saveResult: { success: boolean; error?: string } = { success: false };
+    let saveResult: { success: boolean; error?: string; timedOut?: boolean } = { success: false };
 
     // 3. Save to destination
     if (isSignedIn && activeUser) {
@@ -323,9 +323,9 @@ export default function App() {
         showNotice("Your prayer has been saved.", "success");
         saveResult = { success: true };
       } else {
-        const errorMsg = res.error || "Cloud synchronization was not confirmed by the server.";
-        showNotice("Your prayer is saved in this browser but hasn't synced to your Google account yet. Please try again.", "error", 6000);
-        saveResult = { success: false, error: errorMsg };
+        const errorMsg = res.error || "Your prayer is saved locally in this browser, but it has not synced yet.";
+        showNotice("Your prayer is saved in this browser, but it has not synced yet. Please try again.", "error", 6000);
+        saveResult = { success: false, error: errorMsg, timedOut: res.timedOut };
       }
     } else {
       // Guest storage (only after confirmed auth initialization and no user)

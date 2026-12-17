@@ -102,6 +102,15 @@ export const PENDING_PRAYERS_PREFIX = "prayerlife_pending_prayers_";
 export const LEGACY_BACKUP_PRAYERS_PREFIX = "prayerlife_cloud_backup_prayers_";
 export const MIGRATED_BACKUP_PRAYERS_PREFIX = "prayerlife_migrated_backup_";
 
+export const CLOUD_SAVE_TIMEOUT_MS = 10000;
+
+export interface SaveCloudPrayerOptions {
+  timeoutMs?: number;
+  currentUid?: string | null;
+  writeDoc?: (sanitized: Record<string, any>) => Promise<void>;
+  readFromServer?: () => Promise<{ exists: boolean; fromCache: boolean }>;
+}
+
 // ==========================================
 // DATA SERVICE: STRICT PRIVATE SUBCOLLECTIONS
 // ==========================================
@@ -327,31 +336,65 @@ export const dataService = {
     return this.combineAndDeduplicatePrayers(cloudPrayers, pendingPrayers);
   },
 
-  async saveCloudPrayer(uid: string, prayer: PrayerEntry): Promise<{ success: boolean; offline?: boolean; error?: string }> {
+  async saveCloudPrayer(
+    uid: string,
+    prayer: PrayerEntry,
+    options?: SaveCloudPrayerOptions
+  ): Promise<{ success: boolean; offline?: boolean; timedOut?: boolean; error?: string }> {
+    // 1. Store a local pending copy BEFORE attempting the Firestore write
+    this.savePendingPrayer(uid, prayer);
+
+    const timeoutMs = options?.timeoutMs ?? CLOUD_SAVE_TIMEOUT_MS;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
     try {
       // Guard: Ensure user authentication is initialized and matches target owner UID
-      const currentUser = auth.currentUser;
-      if (!currentUser || currentUser.uid !== uid) {
+      const activeUid = options && "currentUid" in options ? options.currentUid : auth.currentUser?.uid;
+      if (!activeUid || activeUid !== uid) {
         const authErr = "User authentication is not initialized or user ID does not match intended prayer owner.";
         console.warn("[Firestore] saveCloudPrayer guard:", authErr);
-        // Preserve locally in pending storage without overwriting other entries
-        this.savePendingPrayer(uid, prayer);
         return { success: false, offline: true, error: authErr };
       }
 
       const sanitized = this.cleanPayload(prayer);
-      const prayerDoc = doc(db, "users", uid, "prayers", prayer.id);
-      
-      // Perform write to Firestore
-      await setDoc(prayerDoc, sanitized, { merge: true });
+      const needsDefaultFirestore = !options?.writeDoc || !options?.readFromServer;
+      const prayerDoc = needsDefaultFirestore ? doc(db, "users", uid, "prayers", prayer.id) : null;
 
-      // Rigorously inspect actual Firestore write outcome from the server
-      const serverSnap = await getDocFromServer(prayerDoc);
-      if (!serverSnap.exists() || serverSnap.metadata.fromCache) {
-        throw new Error("Firestore server write was not confirmed.");
-      }
+      const performWrite =
+        options?.writeDoc ??
+        ((payload: Record<string, any>) => setDoc(prayerDoc!, payload, { merge: true }));
 
-      // Server-confirmed success: safe to remove from pending queue
+      const performReadFromServer =
+        options?.readFromServer ??
+        (async () => {
+          const snap = await getDocFromServer(prayerDoc!);
+          return { exists: snap.exists(), fromCache: snap.metadata.fromCache };
+        });
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          const timeoutErr = new Error(
+            "Cloud save timed out. Your prayer is saved locally in this browser, but it has not synced yet."
+          );
+          (timeoutErr as any).code = "deadline-exceeded";
+          (timeoutErr as any).isTimeout = true;
+          reject(timeoutErr);
+        }, timeoutMs);
+      });
+
+      // 2. Enforce a single timeout covering BOTH the write and the server read-back
+      await Promise.race([
+        (async () => {
+          await performWrite(sanitized);
+          const serverSnap = await performReadFromServer();
+          if (!serverSnap.exists || serverSnap.fromCache) {
+            throw new Error("Firestore server write was not confirmed.");
+          }
+        })(),
+        timeoutPromise
+      ]);
+
+      // 3. Server-confirmed success: only now remove the local pending copy
       this.removePendingPrayer(uid, prayer.id);
 
       // Update cloud cache with verified record
@@ -362,9 +405,17 @@ export const dataService = {
       return { success: true };
     } catch (err: any) {
       console.warn("[Firestore] Cloud save prayer note:", err);
-      // Safely preserve in local pending storage so prayer is NEVER lost
-      this.savePendingPrayer(uid, prayer);
-      return { success: false, offline: true, error: err?.message || String(err) };
+      // Local pending copy was already stored before the write attempt and stays preserved
+      return {
+        success: false,
+        offline: true,
+        timedOut: Boolean(err?.isTimeout),
+        error: err?.message || String(err)
+      };
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
     }
   },
 

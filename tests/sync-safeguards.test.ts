@@ -10,11 +10,14 @@
  * 6. Duplicate prayer IDs.
  * 7. Conflicting prayer content.
  * 8. Saving a prayer without AI suggestions.
+ * 9. Write that never responds (pending-before-write + timeout + same-ID retry).
+ * 10. Server read-back that never responds (timeout covers read-back too).
  */
 
 import {
   dataService,
   PrayerEntry,
+  CLOUD_SAVE_TIMEOUT_MS,
   PENDING_PRAYERS_PREFIX,
   CLOUD_CACHE_PRAYERS_PREFIX,
   GUEST_PRAYERS_KEY,
@@ -345,8 +348,123 @@ async function runTests() {
     passedCount++;
   }
 
+  // -------------------------------------------------------------
+  // Test 9: Write that never responds (pending before write, timeout, same-ID retry)
+  // -------------------------------------------------------------
+  {
+    console.log("Test 9: Write that never responds (pending before write + timeout + retry)...");
+    localStorage.clear();
+    assert(CLOUD_SAVE_TIMEOUT_MS === 10000, "Default cloud save timeout must be 10,000 ms (10 seconds)");
+
+    const testUid = "test_user_9";
+    const stablePrayerId = "pray_never_responds_1";
+    const hangingPrayer: PrayerEntry = {
+      id: stablePrayerId,
+      userId: testUid,
+      title: "Hanging Write Test Prayer",
+      content: "Lord, hold this prayer safely even when the network stalls.",
+      isAnswered: false,
+      answeredAt: null,
+      createdAt: new Date().toISOString(),
+      isShared: false
+    };
+
+    let pendingPresentBeforeWriteSettled = false;
+
+    const result = await dataService.saveCloudPrayer(testUid, hangingPrayer, {
+      timeoutMs: 50,
+      currentUid: testUid,
+      writeDoc: () => {
+        // Verify local pending copy was ALREADY stored BEFORE the write completes
+        const pendingMidWrite = dataService.getPendingPrayers(testUid);
+        pendingPresentBeforeWriteSettled =
+          pendingMidWrite.length === 1 && pendingMidWrite[0].id === stablePrayerId;
+        // Return a Promise that NEVER resolves or rejects
+        return new Promise<void>(() => {});
+      },
+      readFromServer: async () => ({ exists: true, fromCache: false })
+    });
+
+    assert(pendingPresentBeforeWriteSettled, "Local pending copy MUST be stored BEFORE attempting Firestore write");
+    assert(result.success === false, "Hanging write must NOT report success");
+    assert(result.timedOut === true, "Hanging write must report timedOut: true");
+    assert(
+      (result.error || "").toLowerCase().includes("not synced yet"),
+      "Timeout error message must state that the prayer has not synced yet"
+    );
+
+    const pendingAfterTimeout = dataService.getPendingPrayers(testUid);
+    assert(pendingAfterTimeout.length === 1, "Pending copy must remain preserved after timeout");
+    assert(pendingAfterTimeout[0].id === stablePrayerId, "Pending copy must retain exact prayer ID");
+    assert(
+      dataService.getCloudCachePrayers(testUid).length === 0,
+      "Timed-out write must NOT be added to confirmed cloud cache"
+    );
+
+    // Retry with the exact same prayer ID when server responds cleanly
+    let writtenIdOnRetry = "";
+    const retryResult = await dataService.saveCloudPrayer(testUid, hangingPrayer, {
+      timeoutMs: 50,
+      currentUid: testUid,
+      writeDoc: async (sanitized) => {
+        writtenIdOnRetry = sanitized.id;
+      },
+      readFromServer: async () => ({ exists: true, fromCache: false })
+    });
+
+    assert(retryResult.success === true, "Retry with responding server must succeed");
+    assert(writtenIdOnRetry === stablePrayerId, "Retry must reuse the exact same prayer ID");
+    assert(
+      dataService.getPendingPrayers(testUid).length === 0,
+      "Pending copy must be removed ONLY after server confirms"
+    );
+    assert(
+      dataService.getCloudCachePrayers(testUid).length === 1,
+      "Confirmed prayer must be stored once in cloud cache"
+    );
+
+    console.log("  ✓ PASSED: Never-responding write timed out cleanly, preserved pending copy before write, and cleared it only after confirmed same-ID retry.\n");
+    passedCount++;
+  }
+
+  // -------------------------------------------------------------
+  // Test 10: Server read-back that never responds (timeout covers read-back too)
+  // -------------------------------------------------------------
+  {
+    console.log("Test 10: Server read-back that never responds...");
+    localStorage.clear();
+    const testUid = "test_user_10";
+    const prayer: PrayerEntry = {
+      id: "pray_hanging_read_1",
+      userId: testUid,
+      title: "Hanging Server Read-Back Test",
+      content: "Testing read-back timeout.",
+      isAnswered: false,
+      answeredAt: null,
+      createdAt: new Date().toISOString(),
+      isShared: false
+    };
+
+    const result = await dataService.saveCloudPrayer(testUid, prayer, {
+      timeoutMs: 50,
+      currentUid: testUid,
+      writeDoc: async () => {},
+      readFromServer: () => new Promise<{ exists: boolean; fromCache: boolean }>(() => {})
+    });
+
+    assert(result.success === false, "Hanging server read-back must NOT report success");
+    assert(result.timedOut === true, "Hanging server read-back must trigger timeout");
+    assert(
+      dataService.getPendingPrayers(testUid).length === 1,
+      "Pending copy must remain preserved when read-back times out"
+    );
+
+    console.log("  ✓ PASSED: Timeout covers server read-back as well as write, preserving pending copy.\n");
+    passedCount++;
+  }
+
   console.log(`=======================================================`);
-  console.log(`ALL ${passedCount}/8 TESTS PASSED SUCCESSFULLY!`);
+  console.log(`ALL ${passedCount}/10 TESTS PASSED SUCCESSFULLY!`);
   console.log(`=======================================================\n`);
 }
 

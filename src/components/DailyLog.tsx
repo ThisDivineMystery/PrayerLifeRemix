@@ -6,7 +6,7 @@ import { PrayerEntry } from "../firebase";
 interface DailyLogProps {
   prayers: PrayerEntry[];
   userId: string;
-  onAddPrayer: (title: string, content: string, isShared: boolean, aiSuggestions?: string, existingId?: string) => Promise<{ success: boolean; error?: string } | void>;
+  onAddPrayer: (title: string, content: string, isShared: boolean, aiSuggestions?: string, existingId?: string) => Promise<{ success: boolean; error?: string; timedOut?: boolean } | void>;
   onToggleAnswered: (prayer: PrayerEntry) => Promise<void>;
   onDeletePrayer: (id: string) => Promise<void>;
   onTriggerAIStat: () => void; // call to increment AI usage counter in badges
@@ -97,16 +97,21 @@ export function DailyLog({
         setRetryNotice(null);
         showNotice("Prayer entry logged to your book of faith!");
       } else {
-        // Saving failed or only a local pending backup was created:
-        // Do not clear the form; preserve complete prayer text and show clear retry message
-        const errMsg = result && (result as any).error ? (result as any).error : "Cloud synchronization was not confirmed by the server.";
-        setRetryNotice(`Your prayer text is preserved. Cloud sync was not confirmed: ${errMsg} Please click to retry.`);
-        showNotice("Cloud save not confirmed. Prayer text preserved — please retry.");
+        // Saving failed, timed out, or only a local pending backup was created:
+        // Do not clear the form; preserve complete prayer text and reuse docId on retry
+        const isTimeout = Boolean((result as any)?.timedOut);
+        const errMsg = result && (result as any).error ? (result as any).error : "It has not synced yet.";
+        setRetryNotice(
+          isTimeout
+            ? "Your prayer is saved locally in this browser, but it has not synced yet (the cloud save timed out after 10 seconds). Your text is preserved—click Retry Saving Prayer to try again."
+            : `Your prayer text is preserved, but it has not synced yet (${errMsg}). Please click to retry.`
+        );
+        showNotice("Your prayer has not synced yet. Prayer text preserved — please retry.");
       }
     } catch (err: any) {
       const errMsg = err?.message || "An error occurred while saving.";
-      setRetryNotice(`Your prayer text is preserved. Error: ${errMsg} Please click to retry.`);
-      showNotice("Cloud save failed. Prayer text preserved — please retry.");
+      setRetryNotice(`Your prayer text is preserved, but it has not synced yet (${errMsg}). Please click to retry.`);
+      showNotice("Your prayer has not synced yet. Prayer text preserved — please retry.");
     } finally {
       setIsSubmitting(false);
     }
