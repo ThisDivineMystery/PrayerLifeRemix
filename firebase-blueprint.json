@@ -1,0 +1,76 @@
+{
+  "entities": {
+    "PrayerEntry": {
+      "title": "PrayerEntry",
+      "description": "A private prayer entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "isAnswered": { "type": "boolean" },
+        "answeredAt": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "specificityPrompt": { "type": "string" },
+        "aiSuggestions": { "type": "string" },
+        "isShared": { "type": "boolean" }
+      },
+      "required": ["id", "title", "content", "isAnswered", "createdAt"]
+    },
+    "UserProgress": {
+      "title": "UserProgress",
+      "description": "Streak and prayer level progress",
+      "type": "object",
+      "properties": {
+        "streakCount": { "type": "integer" },
+        "lastPrayerDate": { "type": "string" },
+        "level": { "type": "string" }
+      },
+      "required": ["streakCount", "level"]
+    },
+    "UserMilestone": {
+      "title": "UserMilestone",
+      "description": "An unlocked milestone badge",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "unlockedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Personal prayer settings and assessment path",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "reminderTime": { "type": "string" },
+        "focusAreas": { "type": "array" },
+        "planType": { "type": "string" },
+        "completedSteps": { "type": "array" },
+        "isPlanQuizCompleted": { "type": "boolean" }
+      },
+      "required": ["displayName", "email"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/prayers/{prayerId}": {
+      "schema": "PrayerEntry",
+      "description": "User's private prayer log entries"
+    },
+    "/users/{userId}/progress/main": {
+      "schema": "UserProgress",
+      "description": "User's private streak count and level progress"
+    },
+    "/users/{userId}/milestones/{milestoneId}": {
+      "schema": "UserMilestone",
+      "description": "User's private unlocked milestone badges"
+    },
+    "/users/{userId}/settings/main": {
+      "schema": "UserSettings",
+      "description": "User's private prayer preferences and path settings"
+    }
+  }
+}
