@@ -101,6 +101,7 @@ export const CLOUD_CACHE_PRAYERS_PREFIX = "prayerlife_cloud_cache_prayers_";
 export const PENDING_PRAYERS_PREFIX = "prayerlife_pending_prayers_";
 export const LEGACY_BACKUP_PRAYERS_PREFIX = "prayerlife_cloud_backup_prayers_";
 export const MIGRATED_BACKUP_PRAYERS_PREFIX = "prayerlife_migrated_backup_";
+export const MIGRATED_PROFILE_FLAG_PREFIX = "prayerlife_migrated_profile_";
 
 export const CLOUD_SAVE_TIMEOUT_MS = 10000;
 
@@ -109,6 +110,13 @@ export interface SaveCloudPrayerOptions {
   currentUid?: string | null;
   writeDoc?: (sanitized: Record<string, any>) => Promise<void>;
   readFromServer?: () => Promise<{ exists: boolean; fromCache: boolean }>;
+}
+
+export interface MigrateCloudOptions {
+  getCloudPrayersFn?: () => Promise<PrayerEntry[]>;
+  saveCloudPrayerFn?: (prayer: PrayerEntry) => Promise<{ success: boolean; offline?: boolean; timedOut?: boolean; error?: string }>;
+  verifyPrayerOnServerFn?: (prayer: PrayerEntry) => Promise<{ exists: boolean; fromCache: boolean; content?: string }>;
+  saveProfilePartsFn?: (localProfile: UserProfile) => Promise<void>;
 }
 
 // ==========================================
@@ -294,16 +302,23 @@ export const dataService = {
   },
 
   // 1. prayers: users/{uid}/prayers/{prayerId}
-  async getCloudPrayers(uid: string): Promise<PrayerEntry[]> {
+  async getCloudPrayers(
+    uid: string,
+    options?: { fetchDocs?: () => Promise<PrayerEntry[]> }
+  ): Promise<PrayerEntry[]> {
     let cloudPrayers: PrayerEntry[] = [];
     let fetchSucceeded = false;
 
     try {
-      const prayersCol = collection(db, "users", uid, "prayers");
-      const snap = await getDocs(prayersCol);
-      snap.forEach((docSnap) => {
-        cloudPrayers.push({ id: docSnap.id, ...docSnap.data() } as PrayerEntry);
-      });
+      if (options?.fetchDocs) {
+        cloudPrayers = await options.fetchDocs();
+      } else {
+        const prayersCol = collection(db, "users", uid, "prayers");
+        const snap = await getDocs(prayersCol);
+        snap.forEach((docSnap) => {
+          cloudPrayers.push({ id: docSnap.id, ...docSnap.data() } as PrayerEntry);
+        });
+      }
       fetchSucceeded = true;
       // Strictly update the cloud cache only (NEVER touch unsynced local pending storage)
       this.saveCloudCachePrayers(uid, cloudPrayers);
@@ -419,17 +434,33 @@ export const dataService = {
     }
   },
 
-  async deleteCloudPrayer(uid: string, prayerId: string): Promise<{ success: boolean }> {
+  async deleteCloudPrayer(
+    uid: string,
+    prayerId: string,
+    options?: { deleteDocFn?: () => Promise<void> }
+  ): Promise<{ success: boolean }> {
+    const baseId = prayerId.replace(/_local_conflict$/, "");
+    const idsToRemove = new Set([prayerId, baseId]);
+
     try {
-      const prayerDoc = doc(db, "users", uid, "prayers", prayerId);
-      await deleteDoc(prayerDoc);
+      if (options?.deleteDocFn) {
+        await options.deleteDocFn();
+      } else {
+        const prayerDoc = doc(db, "users", uid, "prayers", prayerId);
+        await deleteDoc(prayerDoc);
+      }
     } catch (err) {
       console.warn("[Firestore] Cloud delete prayer note:", err);
     }
 
-    this.removePendingPrayer(uid, prayerId);
+    // Remove any pending or active guest copies so a deleted prayer is never re-uploaded
+    for (const id of idsToRemove) {
+      this.removePendingPrayer(uid, id);
+    }
+    this.removeGuestPrayersByIds(idsToRemove);
+
     const cached = this.getCloudCachePrayers(uid);
-    this.saveCloudCachePrayers(uid, cached.filter(p => p.id !== prayerId));
+    this.saveCloudCachePrayers(uid, cached.filter(p => !idsToRemove.has(p.id)));
     return { success: true };
   },
 
@@ -583,19 +614,74 @@ export const dataService = {
 
   // --- GUEST STORAGE (LOCAL-ONLY) ---
   getGuestPrayers(): PrayerEntry[] {
-    const raw = localStorage.getItem(GUEST_PRAYERS_KEY) || localStorage.getItem(LEGACY_PRAYERS_KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch {}
+    const results: PrayerEntry[] = [];
+    const seenIds = new Set<string>();
+
+    for (const key of [GUEST_PRAYERS_KEY, LEGACY_PRAYERS_KEY]) {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (item && item.id && !seenIds.has(item.id)) {
+                seenIds.add(item.id);
+                results.push(item);
+              }
+            }
+          }
+        } catch {}
+      }
     }
-    return [];
+
+    return results;
   },
 
   saveGuestPrayers(prayers: PrayerEntry[]): void {
     localStorage.setItem(GUEST_PRAYERS_KEY, JSON.stringify(prayers));
     localStorage.setItem(LEGACY_PRAYERS_KEY, JSON.stringify(prayers));
+  },
+
+  removeGuestPrayersByIds(prayerIds: Set<string>): void {
+    if (prayerIds.size === 0) return;
+
+    for (const key of [GUEST_PRAYERS_KEY, LEGACY_PRAYERS_KEY]) {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const filtered = parsed.filter(
+              (p: PrayerEntry) => !(p && p.id && prayerIds.has(p.id))
+            );
+            localStorage.setItem(key, JSON.stringify(filtered));
+          }
+        } catch {}
+      }
+    }
+  },
+
+  getMigratedBackupPrayers(uid: string): PrayerEntry[] {
+    const raw = localStorage.getItem(`${MIGRATED_BACKUP_PRAYERS_PREFIX}${uid}`);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+    }
+    return [];
+  },
+
+  getMigratedPrayerIds(uid: string): Set<string> {
+    const ids = new Set<string>();
+    for (const p of this.getMigratedBackupPrayers(uid)) {
+      if (p && p.id) ids.add(p.id);
+    }
+    return ids;
+  },
+
+  hasMigratedGuestProfile(uid: string): boolean {
+    return localStorage.getItem(`${MIGRATED_PROFILE_FLAG_PREFIX}${uid}`) !== null;
   },
 
   getGuestProfile(): UserProfile {
@@ -624,14 +710,19 @@ export const dataService = {
   },
 
   // --- STEP 4: SAFE LOCAL-TO-CLOUD MIGRATION (NON-DESTRUCTIVE) ---
-  async hasUnsyncedLocalData(uid: string): Promise<boolean> {
+  async hasUnsyncedLocalData(
+    uid: string,
+    options?: { getCloudPrayersFn?: () => Promise<PrayerEntry[]> }
+  ): Promise<boolean> {
+    const migratedIds = this.getMigratedPrayerIds(uid);
     const guestPrayers = this.getGuestPrayers();
     const pendingPrayers = this.getPendingPrayers(uid);
     const candidatePrayers: PrayerEntry[] = [];
     const seenIds = new Set<string>();
 
     for (const p of [...guestPrayers, ...pendingPrayers]) {
-      if (p && p.id && !seenIds.has(p.id)) {
+      // Never offer already-migrated prayer IDs again
+      if (p && p.id && !seenIds.has(p.id) && !migratedIds.has(p.id)) {
         seenIds.add(p.id);
         candidatePrayers.push(p);
       }
@@ -639,7 +730,9 @@ export const dataService = {
 
     if (candidatePrayers.length > 0) {
       try {
-        const cloudPrayers = await this.getCloudPrayers(uid);
+        const cloudPrayers = options?.getCloudPrayersFn
+          ? await options.getCloudPrayersFn()
+          : await this.getCloudPrayers(uid);
         const cloudMap = new Map<string, PrayerEntry>();
         for (const cp of cloudPrayers) {
           cloudMap.set(cp.id, cp);
@@ -661,7 +754,9 @@ export const dataService = {
     }
 
     const profile = this.getGuestProfile();
-    if (profile.streakCount > 0 || (profile.unlockedBadges && profile.unlockedBadges.length > 0)) {
+    const hasGuestProfileProgress =
+      profile.streakCount > 0 || (profile.unlockedBadges && profile.unlockedBadges.length > 0);
+    if (hasGuestProfileProgress && !this.hasMigratedGuestProfile(uid)) {
       return true;
     }
 
@@ -678,25 +773,35 @@ export const dataService = {
     return false;
   },
 
-  async migrateLocalDataToCloud(uid: string): Promise<{ success: boolean; migratedCount: number; error?: string }> {
+  async migrateLocalDataToCloud(
+    uid: string,
+    options?: MigrateCloudOptions
+  ): Promise<{ success: boolean; migratedCount: number; error?: string }> {
+    const migratedIds = this.getMigratedPrayerIds(uid);
     const guestPrayers = this.getGuestPrayers();
     const pendingPrayers = this.getPendingPrayers(uid);
 
-    // Combine unique candidate local prayers
+    // Combine unique candidate local prayers, excluding already-migrated IDs
     const seenIds = new Set<string>();
     const candidatePrayers: PrayerEntry[] = [];
     for (const p of [...guestPrayers, ...pendingPrayers]) {
-      if (p && p.id && !seenIds.has(p.id)) {
+      if (p && p.id && !seenIds.has(p.id) && !migratedIds.has(p.id)) {
         seenIds.add(p.id);
         candidatePrayers.push(p);
       }
     }
 
     const localProfile = this.getGuestProfile();
+    const profileAlreadyMigrated = this.hasMigratedGuestProfile(uid);
+    const hasProfileToMigrate =
+      !profileAlreadyMigrated &&
+      (localProfile.streakCount > 0 || (localProfile.unlockedBadges && localProfile.unlockedBadges.length > 0));
 
     try {
       // 1. Fetch existing cloud prayers to compare and prevent duplicate overwriting
-      const existingCloudPrayers = await this.getCloudPrayers(uid);
+      const existingCloudPrayers = options?.getCloudPrayersFn
+        ? await options.getCloudPrayersFn()
+        : await this.getCloudPrayers(uid);
       const cloudMap = new Map<string, PrayerEntry>();
       for (const cp of existingCloudPrayers) {
         cloudMap.set(cp.id, cp);
@@ -711,8 +816,6 @@ export const dataService = {
           (match.title || "").trim() !== (p.title || "").trim()
         );
       });
-
-      const hasProfileToMigrate = localProfile.streakCount > 0 || (localProfile.unlockedBadges && localProfile.unlockedBadges.length > 0);
 
       // Requirement 3: Do not report successful migration if nothing was transferred
       if (candidatePrayers.length === 0 && !hasProfileToMigrate) {
@@ -732,7 +835,9 @@ export const dataService = {
           ...prayer,
           userId: uid
         };
-        const res = await this.saveCloudPrayer(uid, privatePrayer);
+        const res = options?.saveCloudPrayerFn
+          ? await options.saveCloudPrayerFn(privatePrayer)
+          : await this.saveCloudPrayer(uid, privatePrayer);
         if (res.success) {
           migratedCount++;
           uploadedPrayers.push(privatePrayer);
@@ -741,61 +846,96 @@ export const dataService = {
         }
       }
 
-      // 3. Strict Verification: verify every uploaded prayer exists in Firestore with correct ID and content
+      // 3. Strict Server Verification: confirm every uploaded prayer exists on the server with correct ID and content
       for (const item of uploadedPrayers) {
-        const docRef = doc(db, "users", uid, "prayers", item.id);
-        const snap = await getDoc(docRef);
-        if (!snap.exists()) {
-          throw new Error(`Verification failed: prayer "${item.title}" was not found in Firestore.`);
-        }
-        const cloudDocData = snap.data() as PrayerEntry;
-        if ((cloudDocData.content || "").trim() !== (item.content || "").trim()) {
-          throw new Error(`Verification failed: content mismatch for prayer "${item.title}".`);
+        if (options?.verifyPrayerOnServerFn) {
+          const check = await options.verifyPrayerOnServerFn(item);
+          if (!check.exists || check.fromCache) {
+            throw new Error(`Verification failed: prayer "${item.title}" was not confirmed by Firestore server.`);
+          }
+          if ((check.content || "").trim() !== (item.content || "").trim()) {
+            throw new Error(`Verification failed: content mismatch for prayer "${item.title}".`);
+          }
+        } else {
+          const docRef = doc(db, "users", uid, "prayers", item.id);
+          const snap = await getDocFromServer(docRef);
+          if (!snap.exists() || snap.metadata.fromCache) {
+            throw new Error(`Verification failed: prayer "${item.title}" was not found on Firestore server.`);
+          }
+          const cloudDocData = snap.data() as PrayerEntry;
+          if ((cloudDocData.content || "").trim() !== (item.content || "").trim()) {
+            throw new Error(`Verification failed: content mismatch for prayer "${item.title}".`);
+          }
         }
       }
 
-      // 4. Save progress merging the highest streak
-      const existingProgress = await this.getCloudProgress(uid);
-      const finalStreak = Math.max(localProfile.streakCount || 0, existingProgress?.streakCount || 0);
-      const finalLevel = existingProgress?.level || localProfile.level;
-      const finalDate = localProfile.lastPrayerDate || existingProgress?.lastPrayerDate || null;
+      // 4. Only migrate guest progress, badges, settings, and assessment if not already migrated
+      if (hasProfileToMigrate) {
+        if (options?.saveProfilePartsFn) {
+          await options.saveProfilePartsFn(localProfile);
+        } else {
+          const existingProgress = await this.getCloudProgress(uid);
+          const finalStreak = Math.max(localProfile.streakCount || 0, existingProgress?.streakCount || 0);
+          const finalLevel = existingProgress?.level || localProfile.level;
+          const finalDate = localProfile.lastPrayerDate || existingProgress?.lastPrayerDate || null;
 
-      await this.saveCloudProgress(uid, finalStreak, finalDate, finalLevel);
+          await this.saveCloudProgress(uid, finalStreak, finalDate, finalLevel);
 
-      // 5. Merge milestone badges
-      const existingBadges = await this.getCloudMilestones(uid);
-      const mergedBadges = Array.from(new Set([...existingBadges, ...(localProfile.unlockedBadges || [])]));
-      for (const badge of mergedBadges) {
-        await this.saveCloudMilestone(uid, badge);
+          const existingBadges = await this.getCloudMilestones(uid);
+          const mergedBadges = Array.from(new Set([...existingBadges, ...(localProfile.unlockedBadges || [])]));
+          for (const badge of mergedBadges) {
+            await this.saveCloudMilestone(uid, badge);
+          }
+
+          await this.saveCloudSettings(uid, {
+            displayName: localProfile.displayName,
+            email: localProfile.email,
+            reminderTime: localProfile.prayerPreferences.reminderTime,
+            focusAreas: localProfile.prayerPreferences.focusAreas,
+            planType: localProfile.prayerPreferences.planType,
+            completedSteps: localProfile.prayerPreferences.completedSteps || [],
+            isPlanQuizCompleted: localProfile.prayerPreferences.isPlanQuizCompleted
+          });
+
+          await this.saveCloudAssessment(uid, "main", {
+            planType: localProfile.prayerPreferences.planType,
+            focusAreas: localProfile.prayerPreferences.focusAreas,
+            completedSteps: localProfile.prayerPreferences.completedSteps || []
+          });
+        }
       }
 
-      // 6. Save settings and assessment
-      await this.saveCloudSettings(uid, {
-        displayName: localProfile.displayName,
-        email: localProfile.email,
-        reminderTime: localProfile.prayerPreferences.reminderTime,
-        focusAreas: localProfile.prayerPreferences.focusAreas,
-        planType: localProfile.prayerPreferences.planType,
-        completedSteps: localProfile.prayerPreferences.completedSteps || [],
-        isPlanQuizCompleted: localProfile.prayerPreferences.isPlanQuizCompleted
-      });
+      // 5. Server confirmed migration:
+      // - Keep & merge existing migrated backup so migrated IDs are recognized forever
+      // - Remove migrated prayers from active guest storage (both guest and legacy keys)
+      // - Record that guest streaks and badges were migrated
+      const existingBackup = this.getMigratedBackupPrayers(uid);
+      const mergedBackupMap = new Map<string, PrayerEntry>();
+      for (const p of [...existingBackup, ...candidatePrayers]) {
+        if (p && p.id) mergedBackupMap.set(p.id, p);
+      }
+      localStorage.setItem(
+        `${MIGRATED_BACKUP_PRAYERS_PREFIX}${uid}`,
+        JSON.stringify(Array.from(mergedBackupMap.values()))
+      );
 
-      await this.saveCloudAssessment(uid, "main", {
-        planType: localProfile.prayerPreferences.planType,
-        focusAreas: localProfile.prayerPreferences.focusAreas,
-        completedSteps: localProfile.prayerPreferences.completedSteps || []
-      });
+      this.removeGuestPrayersByIds(new Set(candidatePrayers.map(p => p.id)));
 
-      // Requirement 4: RETAIN A SAFE LOCAL BACKUP
-      // Even after migration succeeds, retain a separate local backup until the user has successfully retrieved their journal from another browser or device.
-      // Do not delete local prayer data automatically during this correction.
-      // Store a dedicated safety snapshot under MIGRATED_BACKUP_PRAYERS_PREFIX and preserve guest storage intact!
-      localStorage.setItem(`${MIGRATED_BACKUP_PRAYERS_PREFIX}${uid}`, JSON.stringify(candidatePrayers));
+      if (hasProfileToMigrate) {
+        localStorage.setItem(
+          `${MIGRATED_PROFILE_FLAG_PREFIX}${uid}`,
+          JSON.stringify({
+            migratedAt: new Date().toISOString(),
+            streakCount: localProfile.streakCount,
+            unlockedBadges: localProfile.unlockedBadges || []
+          })
+        );
+      }
 
       return { success: true, migratedCount: migratedCount > 0 ? migratedCount : (hasProfileToMigrate ? 1 : 0) };
     } catch (err: any) {
       console.error("[Migration] Migration error:", err);
-      // Preserve local data intact
+      // If migration fails, keep all local data intact
       return { success: false, migratedCount: 0, error: err?.message || String(err) };
     }
   }

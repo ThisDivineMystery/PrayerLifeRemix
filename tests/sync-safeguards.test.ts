@@ -12,16 +12,22 @@
  * 8. Saving a prayer without AI suggestions.
  * 9. Write that never responds (pending-before-write + timeout + same-ID retry).
  * 10. Server read-back that never responds (timeout covers read-back too).
+ * 11. Migrate -> Delete -> Reload: deleted prayer must not return & migration box must not reappear.
+ * 12. Failed migration preserves all local data without marking migrated.
  */
 
 import {
   dataService,
   PrayerEntry,
+  DEFAULT_PROFILE,
   CLOUD_SAVE_TIMEOUT_MS,
   PENDING_PRAYERS_PREFIX,
   CLOUD_CACHE_PRAYERS_PREFIX,
   GUEST_PRAYERS_KEY,
-  MIGRATED_BACKUP_PRAYERS_PREFIX
+  LEGACY_PRAYERS_KEY,
+  GUEST_USER_KEY,
+  MIGRATED_BACKUP_PRAYERS_PREFIX,
+  MIGRATED_PROFILE_FLAG_PREFIX
 } from "../src/firebase";
 
 // Setup Mock In-Memory LocalStorage for Node testing
@@ -463,8 +469,207 @@ async function runTests() {
     passedCount++;
   }
 
+  // -------------------------------------------------------------
+  // Test 11: Migrate -> Delete -> Reload: prayer must not return & migration modal must not reappear
+  // -------------------------------------------------------------
+  {
+    console.log("Test 11: Migrate -> Delete -> Reload (prayer must not return & modal must not reappear)...");
+    localStorage.clear();
+    const testUid = "test_user_11";
+    const cloudStore = new Map<string, PrayerEntry>();
+
+    const guestPrayer: PrayerEntry = {
+      id: "pray_mig_del_1",
+      userId: "guest-user",
+      title: "Guest Prayer Before Migration",
+      content: "Lord, guide my steps.",
+      isAnswered: false,
+      answeredAt: null,
+      createdAt: new Date().toISOString(),
+      isShared: false
+    };
+
+    // Populate both active guest and legacy keys plus guest streak/badges
+    dataService.saveGuestPrayers([guestPrayer]);
+    const guestProfile = DEFAULT_PROFILE("guest-user", "", "Laura");
+    guestProfile.streakCount = 4;
+    guestProfile.unlockedBadges = ["first_prayer", "streak_3"];
+    dataService.saveGuestProfile(guestProfile);
+
+    // Before migration, prompt should appear
+    const shouldPromptBefore = await dataService.hasUnsyncedLocalData(testUid, {
+      getCloudPrayersFn: async () => Array.from(cloudStore.values())
+    });
+    assert(shouldPromptBefore === true, "Migration modal should be offered before migration");
+
+    // Step 1: Migrate to cloud (server confirms write & read-back)
+    const migResult = await dataService.migrateLocalDataToCloud(testUid, {
+      getCloudPrayersFn: async () => Array.from(cloudStore.values()),
+      saveCloudPrayerFn: async (prayer) => {
+        const res = await dataService.saveCloudPrayer(testUid, prayer, {
+          timeoutMs: 100,
+          currentUid: testUid,
+          writeDoc: async () => {
+            cloudStore.set(prayer.id, prayer);
+          },
+          readFromServer: async () => ({
+            exists: cloudStore.has(prayer.id),
+            fromCache: false
+          })
+        });
+        return res;
+      },
+      verifyPrayerOnServerFn: async (item) => {
+        const found = cloudStore.get(item.id);
+        return {
+          exists: Boolean(found),
+          fromCache: false,
+          content: found?.content
+        };
+      },
+      saveProfilePartsFn: async () => {}
+    });
+
+    assert(migResult.success === true, "Migration must succeed when server confirms");
+    assert(migResult.migratedCount === 1, "Expected 1 prayer migrated");
+    assert(cloudStore.has("pray_mig_del_1"), "Migrated prayer must exist in cloud store");
+
+    // Active guest storage (both guest and legacy keys) must no longer contain the migrated prayer
+    assert(dataService.getGuestPrayers().length === 0, "Active guest prayers must be cleared after confirmed migration");
+    const rawGuestAfter = JSON.parse(localStorage.getItem(GUEST_PRAYERS_KEY) || "[]");
+    const rawLegacyAfter = JSON.parse(localStorage.getItem(LEGACY_PRAYERS_KEY) || "[]");
+    assert(rawGuestAfter.length === 0, "GUEST_PRAYERS_KEY must not retain migrated prayer");
+    assert(rawLegacyAfter.length === 0, "LEGACY_PRAYERS_KEY must not retain migrated prayer");
+
+    // Existing migrated backup and migrated profile flag must be retained
+    assert(
+      dataService.getMigratedPrayerIds(testUid).has("pray_mig_del_1"),
+      "Migrated backup must retain migrated prayer ID"
+    );
+    assert(
+      localStorage.getItem(`${MIGRATED_PROFILE_FLAG_PREFIX}${testUid}`) !== null,
+      "Migrated profile flag must be recorded"
+    );
+
+    // Step 2: Signed-in user deletes the prayer (even if a stale guest/pending copy existed)
+    localStorage.setItem(LEGACY_PRAYERS_KEY, JSON.stringify([guestPrayer]));
+    dataService.savePendingPrayer(testUid, guestPrayer);
+
+    await dataService.deleteCloudPrayer(testUid, "pray_mig_del_1", {
+      deleteDocFn: async () => {
+        cloudStore.delete("pray_mig_del_1");
+      }
+    });
+
+    assert(!cloudStore.has("pray_mig_del_1"), "Prayer must be deleted from cloud store");
+    assert(dataService.getPendingPrayers(testUid).length === 0, "Delete must remove pending copy");
+    assert(dataService.getGuestPrayers().length === 0, "Delete must remove any guest/legacy copy");
+
+    // Step 3: Reload — even if a stale copy somehow returned in guest storage,
+    // migrated backup recognizes its ID and never offers or re-uploads it!
+    localStorage.setItem(GUEST_PRAYERS_KEY, JSON.stringify([guestPrayer]));
+
+    const reloadedPrayers = await dataService.getCloudPrayers(testUid, {
+      fetchDocs: async () => Array.from(cloudStore.values())
+    });
+    assert(reloadedPrayers.length === 0, "Deleted prayer must NOT return on reload");
+
+    const shouldPromptAfterReload = await dataService.hasUnsyncedLocalData(testUid, {
+      getCloudPrayersFn: async () => Array.from(cloudStore.values())
+    });
+    assert(
+      shouldPromptAfterReload === false,
+      "Migration box must NOT reappear for already-migrated prayer IDs or already-migrated guest streaks/badges"
+    );
+
+    // Calling migrateLocalDataToCloud again must NOT re-upload the deleted migrated prayer
+    const reMigResult = await dataService.migrateLocalDataToCloud(testUid, {
+      getCloudPrayersFn: async () => Array.from(cloudStore.values()),
+      saveCloudPrayerFn: async (prayer) => {
+        cloudStore.set(prayer.id, prayer);
+        return { success: true };
+      },
+      verifyPrayerOnServerFn: async (item) => ({
+        exists: cloudStore.has(item.id),
+        fromCache: false,
+        content: cloudStore.get(item.id)?.content
+      }),
+      saveProfilePartsFn: async () => {}
+    });
+    assert(reMigResult.success === false, "Already-migrated prayer must not be migrated again");
+    assert(!cloudStore.has("pray_mig_del_1"), "Deleted migrated prayer must NEVER be re-uploaded to Firestore");
+
+    console.log("  ✓ PASSED: Migrate -> Delete -> Reload keeps deleted prayer gone and prevents migration box reappearance.\n");
+    passedCount++;
+  }
+
+  // -------------------------------------------------------------
+  // Test 12: Failed migration preserves all local data
+  // -------------------------------------------------------------
+  {
+    console.log("Test 12: Failed migration preserves all local data...");
+    localStorage.clear();
+    const testUid = "test_user_12";
+
+    const guestPrayer: PrayerEntry = {
+      id: "pray_mig_fail_1",
+      userId: "guest-user",
+      title: "Prayer During Failed Migration",
+      content: "Keep me safe if migration fails.",
+      isAnswered: false,
+      answeredAt: null,
+      createdAt: new Date().toISOString(),
+      isShared: false
+    };
+
+    dataService.saveGuestPrayers([guestPrayer]);
+    const guestProfile = DEFAULT_PROFILE("guest-user", "", "Laura");
+    guestProfile.streakCount = 2;
+    guestProfile.unlockedBadges = ["first_prayer"];
+    dataService.saveGuestProfile(guestProfile);
+
+    const failResult = await dataService.migrateLocalDataToCloud(testUid, {
+      getCloudPrayersFn: async () => [],
+      saveCloudPrayerFn: async (prayer) =>
+        dataService.saveCloudPrayer(testUid, prayer, {
+          timeoutMs: 50,
+          currentUid: testUid,
+          writeDoc: async () => {
+            throw new Error("Simulated offline failure during migration");
+          },
+          readFromServer: async () => ({ exists: false, fromCache: true })
+        }),
+      saveProfilePartsFn: async () => {}
+    });
+
+    assert(failResult.success === false, "Failed migration must return success: false");
+    assert(
+      dataService.getGuestPrayers().length === 1 && dataService.getGuestPrayers()[0].id === "pray_mig_fail_1",
+      "Active guest storage must remain completely intact when migration fails"
+    );
+    assert(
+      JSON.parse(localStorage.getItem(LEGACY_PRAYERS_KEY) || "[]").length === 1,
+      "Legacy guest storage must remain intact when migration fails"
+    );
+    assert(
+      localStorage.getItem(`${MIGRATED_PROFILE_FLAG_PREFIX}${testUid}`) === null,
+      "Migrated profile flag must NOT be set when migration fails"
+    );
+    assert(
+      localStorage.getItem(`${MIGRATED_BACKUP_PRAYERS_PREFIX}${testUid}`) === null,
+      "Migrated backup must NOT be finalized when migration fails"
+    );
+    assert(
+      (await dataService.hasUnsyncedLocalData(testUid, { getCloudPrayersFn: async () => [] })) === true,
+      "User must still be prompted later to retry failed migration"
+    );
+
+    console.log("  ✓ PASSED: Failed migration kept all guest, legacy, and profile data intact.\n");
+    passedCount++;
+  }
+
   console.log(`=======================================================`);
-  console.log(`ALL ${passedCount}/10 TESTS PASSED SUCCESSFULLY!`);
+  console.log(`ALL ${passedCount}/12 TESTS PASSED SUCCESSFULLY!`);
   console.log(`=======================================================\n`);
 }
 
